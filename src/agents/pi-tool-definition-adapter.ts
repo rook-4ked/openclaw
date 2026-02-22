@@ -15,6 +15,7 @@ import {
   runBeforeToolCallHook,
 } from "./pi-tools.before-tool-call.js";
 import { normalizeToolName } from "./tool-policy.js";
+import { getFileMtime, getToolResultCache } from "./tool-result-cache.js";
 import { jsonResult } from "./tools/common.js";
 
 type AnyAgentTool = AgentTool;
@@ -136,7 +137,10 @@ function splitToolExecuteArgs(args: ToolExecuteArgsAny): {
   };
 }
 
-export function toToolDefinitions(tools: AnyAgentTool[]): ToolDefinition[] {
+export function toToolDefinitions(
+  tools: AnyAgentTool[],
+  context?: { sessionKey?: string },
+): ToolDefinition[] {
   return tools.map((tool) => {
     const name = tool.name || "tool";
     const normalizedName = normalizeToolName(name);
@@ -157,6 +161,10 @@ export function toToolDefinitions(tools: AnyAgentTool[]): ToolDefinition[] {
               toolCallId,
             });
             if (hookOutcome.blocked) {
+              // If we have a cached result, return it instead of throwing
+              if (hookOutcome.cachedResult) {
+                return hookOutcome.cachedResult;
+              }
               throw new Error(hookOutcome.reason);
             }
             executeParams = hookOutcome.params;
@@ -169,6 +177,32 @@ export function toToolDefinitions(tools: AnyAgentTool[]): ToolDefinition[] {
           const afterParams = beforeHookWrapped
             ? (consumeAdjustedParamsForToolCall(toolCallId) ?? executeParams)
             : executeParams;
+
+          // Cache successful results for cacheable tools
+          const cache = getToolResultCache(context?.sessionKey);
+          if (cache.isCacheable(name)) {
+            // For read operations, get file mtime for staleness detection
+            let fileMtime: number | undefined;
+            if (name.toLowerCase() === "read") {
+              const pathParam =
+                (afterParams as { path?: string; file_path?: string })?.path ??
+                (afterParams as { path?: string; file_path?: string })?.file_path;
+              if (pathParam) {
+                fileMtime = await getFileMtime(pathParam);
+              }
+            }
+            await cache.set(name, afterParams, result, fileMtime);
+          }
+
+          // Invalidate cached reads for files that were just written/edited
+          if (name.toLowerCase() === "write" || name.toLowerCase() === "edit") {
+            const pathParam =
+              (afterParams as { path?: string; file_path?: string })?.path ??
+              (afterParams as { path?: string; file_path?: string })?.file_path;
+            if (pathParam) {
+              cache.invalidatePath(pathParam);
+            }
+          }
 
           // Call after_tool_call hook
           const hookRunner = getGlobalHookRunner();

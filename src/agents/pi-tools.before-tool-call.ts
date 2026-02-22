@@ -1,9 +1,11 @@
+import type { AgentToolResult } from "@mariozechner/pi-agent-core";
 import type { ToolLoopDetectionConfig } from "../config/types.tools.js";
 import type { SessionState } from "../logging/diagnostic-session-state.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
 import { getGlobalHookRunner } from "../plugins/hook-runner-global.js";
 import { isPlainObject } from "../utils.js";
 import { normalizeToolName } from "./tool-policy.js";
+import { getToolResultCache } from "./tool-result-cache.js";
 import type { AnyAgentTool } from "./tools/common.js";
 
 export type HookContext = {
@@ -12,7 +14,9 @@ export type HookContext = {
   loopDetection?: ToolLoopDetectionConfig;
 };
 
-type HookOutcome = { blocked: true; reason: string } | { blocked: false; params: unknown };
+type HookOutcome =
+  | { blocked: true; reason: string; cachedResult?: AgentToolResult<unknown> }
+  | { blocked: false; params: unknown };
 
 const log = createSubsystemLogger("agents/tools");
 const BEFORE_TOOL_CALL_WRAPPED = Symbol("beforeToolCallWrapped");
@@ -79,6 +83,20 @@ export async function runBeforeToolCallHook(args: {
 }): Promise<HookOutcome> {
   const toolName = normalizeToolName(args.toolName || "tool");
   const params = args.params;
+
+  // Check cache for deduplicatable tools (Phase 1: read only)
+  const cache = getToolResultCache(args.ctx?.sessionKey);
+  const cacheResult = await cache.get(toolName, params);
+  if (cacheResult.hit) {
+    log.debug(
+      `tool-result-cache: returning cached result for ${toolName} (unchanged since turn ${cacheResult.turnIndex})`,
+    );
+    return {
+      blocked: true,
+      reason: `[File unchanged since turn ${cacheResult.turnIndex}]`,
+      cachedResult: cacheResult.result,
+    };
+  }
 
   if (args.ctx?.sessionKey) {
     const { getDiagnosticSessionState } = await import("../logging/diagnostic-session-state.js");
